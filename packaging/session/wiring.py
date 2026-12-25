@@ -64,7 +64,6 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 from collections import namedtuple
 
 SCHEMA = 1
@@ -258,8 +257,33 @@ def read_user_file(path, cap, follow=False):
     return data.decode(errors="replace")
 
 
+_phandle_cache = None
+
+
+class _PhandleCache:
+    """Reuse one device-tree phandle walk across read_dt() and audio_stack()
+    within a single self-check pass."""
+
+    def __enter__(self):
+        global _phandle_cache
+        self._prev = _phandle_cache
+        _phandle_cache = {}
+        return self
+
+    def __exit__(self, *_exc):
+        global _phandle_cache
+        _phandle_cache = self._prev
+
+
+def cache_phandles():
+    return _PhandleCache()
+
+
 def _phandles(root):
     """{phandle: node path} over the whole tree."""
+    key = os.path.realpath(root) if _phandle_cache is not None else None
+    if key is not None and key in _phandle_cache:
+        return _phandle_cache[key]
     out = {}
     for d, _dirs, files in os.walk(root):
         for name in ("phandle", "linux,phandle"):
@@ -268,6 +292,8 @@ def _phandles(root):
                     out[_u32s(_read(os.path.join(d, name)))[0]] = d
                 except (OSError, IndexError):
                     pass
+    if key is not None:
+        _phandle_cache[key] = out
     return out
 
 
@@ -291,6 +317,19 @@ def _dai_list(prop, phandles):
     return out
 
 
+def _i2c_map(sysfs="/sys/bus/i2c/devices"):
+    """{realpath(of_node): i2c device name} over `sysfs`, scanned once."""
+    out = {}
+    try:
+        for d in os.listdir(sysfs):
+            of = os.path.join(sysfs, d, "of_node")
+            if os.path.exists(of):
+                out.setdefault(os.path.realpath(of), d)
+    except OSError:
+        pass
+    return out
+
+
 def _i2c_name(node, sysfs="/sys/bus/i2c/devices"):
     """The I2C device (e.g. "1-0038") whose of_node is `node`, if bound."""
     try:
@@ -304,7 +343,7 @@ def _i2c_name(node, sysfs="/sys/bus/i2c/devices"):
     return None
 
 
-def _links(snd, root, phandles, sysfs):
+def _links(snd, root, phandles, sysfs, i2c_map=None):
     links = []
     for d in sorted(os.listdir(snd)):
         p = os.path.join(snd, d)
@@ -326,7 +365,7 @@ def _links(snd, root, phandles, sysfs):
                 f = os.path.join(node, prop)
                 if os.path.exists(f):
                     c[key] = conv(_read(f))
-            i2c = _i2c_name(node, sysfs)
+            i2c = i2c_map.get(os.path.realpath(node)) if i2c_map is not None else _i2c_name(node, sysfs)
             if i2c:
                 c["i2c"] = i2c
             codecs.append(c)
@@ -508,6 +547,7 @@ def read_dt(root="/proc/device-tree", sysfs="/sys/bus/i2c/devices"):
     compatible = _strs(_read(os.path.join(root, "compatible")))
     machine_model = _str(_read(os.path.join(root, "model"))) if os.path.exists(os.path.join(root, "model")) else None
     phandles = _phandles(root)
+    i2c_map = None
     found = []
     for d in sorted(os.listdir(root)):
         p = os.path.join(root, d)
@@ -518,7 +558,9 @@ def read_dt(root="/proc/device-tree", sysfs="/sys/bus/i2c/devices"):
         status = os.path.join(p, "status")
         if os.path.exists(status) and _str(_read(status)) not in ("okay", "ok"):
             continue
-        links = _links(p, root, phandles, sysfs)
+        if i2c_map is None:
+            i2c_map = _i2c_map(sysfs)
+        links = _links(p, root, phandles, sysfs, i2c_map)
         if any(l["name"] in ("Speaker", "Speakers") for l in links):
             found.append((p, links))
     if len(found) != 1:
@@ -601,6 +643,8 @@ def _fdt_to_dir(blob, out):
 def read_dtb(path):
     """read_dt() on a compiled device tree (the kernel build's .dtb): the
     same description, without the I2C bindings only a running Mac has."""
+    import tempfile
+
     with tempfile.TemporaryDirectory() as d:
         root = os.path.join(d, "dt")
         os.makedirs(root)
@@ -1491,6 +1535,8 @@ def read_mic_dt(root="/proc/device-tree"):
 
 def read_mic_dtb(path):
     """read_mic_dt() on a compiled device tree (.dtb)."""
+    import tempfile
+
     with tempfile.TemporaryDirectory() as d:
         root = os.path.join(d, "dt")
         os.makedirs(root)

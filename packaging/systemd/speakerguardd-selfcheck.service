@@ -30,10 +30,20 @@ ConditionPathExists=/proc/device-tree/compatible
 # seat user (exit 2, a success) removes it: nothing to check, skipped. A real
 # provisioning failure fails this unit by dependency before this is looked at.
 ConditionPathExists=/etc/speakerguardd/speakerguardd.conf
+# Written in /run by provisioning when it passed in this boot (and removed by
+# deactivate). If speakerguardd-provision.service was skipped by its own
+# speakerguardd-gate prepare check on a non-v2 kernel or an un-upgraded dual
+# kernel, this file is absent even if an older speakerguardd.conf remains in
+# /etc, so PID 1 skips this unit without running speakerguardd-gate prepare a
+# second time on the login critical path.
+ConditionPathExists=/run/speakerguardd-graph/speakerguardd-owns-speakers
 
 [Service]
 Type=oneshot
-ExecCondition=/usr/libexec/speakerguardd/speakerguardd-gate prepare
+# speakerguardd-provision.service already passed speakerguardd-gate prepare
+# and ran in this boot (guarded by /run/speakerguardd-graph/speakerguardd-owns-speakers
+# above); speakerguardd-provision activate still enforces gate.json policy and
+# speakerguardd.service still runs speakerguardd-gate v2 before any grant.
 # SGV2_PARAMS: the parameter blob (as in SGV2_ARGS); SGV2_TUNING: the tuning
 # source the blob was compiled from, as aurora-speaker-tuning takes it
 # (empty: the installer's bundle in the vendor firmware).

@@ -2676,5 +2676,204 @@ class Capabilities(unittest.TestCase):
                 self.assertRegex(block, r"flags\s*=\s*\[\s*nofail\s*\]", f"module missing nofail in {path}")
 
 
+class SelfcheckFastPath(unittest.TestCase):
+    """On a normal boot ("nothing to do") speakerguardd-selfcheck must not
+    load heavy unused stdlib modules or walk /proc/device-tree and
+    /sys/bus/i2c/devices more than once."""
+
+    def test_fast_path_skips_heavy_unused_stdlib_modules(self):
+        import subprocess, tempfile
+        forbidden = {"argparse", "tempfile", "shutil", "fnmatch", "bz2", "lzma", "zlib", "random", "compression"}
+        with tempfile.TemporaryDirectory(prefix="sgv2-mod-") as d:
+            state = os.path.join(d, "state")
+            os.makedirs(state)
+            params = os.path.join(d, "params.bin")
+            f = fx("j413")
+            w = wiring.derive(f["hw"], f["tuning"])
+            w["method"] = "derived"
+            desc = dict(wiring.describe(f["hw"], w), **gen.FIXTURE_DEVICES)
+            with open(params, "wb") as fh:
+                fh.write(b"SGV2PRM\0" + bytes(16) + w["rate"].to_bytes(4, "little") + bytes(32))
+            rec = {
+                "schema": 1, "version": sgsc.VERSION, "result": "pass", "board": f["hw"]["board"],
+                "kernel": os.uname().release, "params_sha256": sgsc.sha256(params),
+                "wiring": w["hash"], "audio": "a1a1a1a1a1a1a1a1", "card": desc["card"],
+                "amps": len(w["amps"]), "sense": len(w["sense"]), "family": w["family"],
+                "key": w["key"], "method": "derived", "volume_cap_cdb": None,
+                "reasons": [], **gen.FIXTURE_DEVICES,
+            }
+            with open(os.path.join(state, "selfcheck.json"), "w") as fh:
+                json.dump({"record": rec, "machine": desc, "wiring": w}, fh)
+            with open(os.path.join(state, "selfcheck.bind"), "w") as fh:
+                fh.write(sgsc.bind_lines(rec))
+            probe = f"""
+import importlib.machinery, importlib.util, json, os, sys
+here = {HERE!r}
+sys.path.insert(0, here)
+loader = importlib.machinery.SourceFileLoader("sgsc_probe", os.path.join(here, "speakerguardd-selfcheck"))
+spec = importlib.util.spec_from_loader("sgsc_probe", loader)
+sc = importlib.util.module_from_spec(spec)
+loader.exec_module(sc)
+hw, w, desc = {f['hw']!r}, {w!r}, {desc!r}
+sc.lv2_shadows = lambda: []
+sc.derive_live = lambda _args: (hw, w, desc, [])
+sc.audio_of = lambda _hw: "a1a1a1a1a1a1a1a1"
+sc.wiring.live_card = lambda _hw: (0, desc["card"])
+sc.wiring.speaker_devices = lambda _idx: {gen.FIXTURE_DEVICES!r}
+sys.argv = ["speakerguardd-selfcheck", "run", "--defer",
+            "--state", {state!r},
+            "--deferred", {os.path.join(d, "selfcheck.deferred")!r},
+            "--params", {params!r}]
+rc = sc.main()
+print(json.dumps({{"rc": rc, "loaded": sorted(set(sys.modules) & set({sorted(forbidden)!r}))}}))
+"""
+            r = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, check=True)
+            data = json.loads(r.stdout)
+            self.assertEqual(data["rc"], 0, r.stderr)
+            self.assertIn("nothing to do", r.stderr)
+            self.assertEqual(data["loaded"], [], f"heavy modules loaded on fast path: {data['loaded']}")
+
+    def test_fast_path_walks_dt_and_i2c_once(self):
+        import contextlib, io, tempfile
+        f = fx("j413")
+        hw_fx = f["hw"]
+        with tempfile.TemporaryDirectory(prefix="sgv2-dt-") as d:
+            dt = os.path.join(d, "dt")
+            i2c_dir = os.path.join(d, "i2c")
+            state = os.path.join(d, "state")
+            os.makedirs(dt)
+            os.makedirs(i2c_dir)
+            os.makedirs(state)
+            with open(os.path.join(dt, "compatible"), "wb") as fh:
+                fh.write(b"\0".join(s.encode() for s in hw_fx["compatible"]) + b"\0")
+            snd = os.path.join(dt, hw_fx["sound"])
+            os.makedirs(snd)
+            with open(os.path.join(snd, "compatible"), "wb") as fh:
+                fh.write(b"\0".join(s.encode() for s in hw_fx["sound_compatible"]) + b"\0")
+            with open(os.path.join(snd, "model"), "wb") as fh:
+                fh.write(hw_fx["model"].encode() + b"\0")
+            link = hw_fx["links"][0]
+            ldir = os.path.join(snd, "dai-link@0")
+            os.makedirs(os.path.join(ldir, "cpu"))
+            os.makedirs(os.path.join(ldir, "codec"))
+            with open(os.path.join(ldir, "link-name"), "wb") as fh:
+                fh.write(link["name"].encode() + b"\0")
+            ph = 10
+            cpu_phs = []
+            for i, comp in enumerate(link["cpu_compatible"]):
+                cdir = os.path.join(dt, "soc", f"mca@{i}")
+                os.makedirs(cdir)
+                with open(os.path.join(cdir, "phandle"), "wb") as fh:
+                    fh.write(ph.to_bytes(4, "big"))
+                with open(os.path.join(cdir, "compatible"), "wb") as fh:
+                    fh.write(b"\0".join(s.encode() for s in comp) + b"\0")
+                cpu_phs.append(ph)
+                ph += 1
+            with open(os.path.join(ldir, "cpu", "sound-dai"), "wb") as fh:
+                for p in cpu_phs:
+                    fh.write(p.to_bytes(4, "big"))
+            codec_phs = []
+            for idx, codec in enumerate(link["codecs"]):
+                cdir = os.path.join(dt, codec["node"])
+                os.makedirs(cdir)
+                with open(os.path.join(cdir, "phandle"), "wb") as fh:
+                    fh.write(ph.to_bytes(4, "big"))
+                with open(os.path.join(cdir, "compatible"), "wb") as fh:
+                    fh.write(b"\0".join(s.encode() for s in codec["compatible"]) + b"\0")
+                with open(os.path.join(cdir, "sound-name-prefix"), "wb") as fh:
+                    fh.write(codec["prefix"].encode() + b"\0")
+                with open(os.path.join(cdir, "ti,vmon-slot-no"), "wb") as fh:
+                    fh.write(codec["vmon"].to_bytes(4, "big"))
+                with open(os.path.join(cdir, "ti,imon-slot-no"), "wb") as fh:
+                    fh.write(codec["imon"].to_bytes(4, "big"))
+                dev = os.path.join(i2c_dir, f"3-003{idx}")
+                os.makedirs(dev)
+                os.symlink(cdir, os.path.join(dev, "of_node"))
+                codec_phs.append(ph)
+                ph += 1
+            with open(os.path.join(ldir, "codec", "sound-dai"), "wb") as fh:
+                for p in codec_phs:
+                    fh.write(p.to_bytes(4, "big"))
+
+            hw_live = wiring.read_dt(dt, sysfs=i2c_dir)
+            w = wiring.derive(hw_live, f["tuning"])
+            w["method"] = "derived"
+            desc = dict(wiring.describe(hw_live, w), **gen.FIXTURE_DEVICES)
+            expected_audio = wiring.audio_stack(hw_live["sound"], root=dt, modules=os.path.join(d, "nomod"),
+                                                sysfs=os.path.join(d, "nosys"))
+            params = os.path.join(d, "params.bin")
+            with open(params, "wb") as fh:
+                fh.write(b"SGV2PRM\0" + bytes(16) + w["rate"].to_bytes(4, "little") + bytes(32))
+            rec = {
+                "schema": 1, "version": sgsc.VERSION, "result": "pass", "board": hw_live["board"],
+                "kernel": os.uname().release, "params_sha256": sgsc.sha256(params),
+                "wiring": w["hash"], "audio": expected_audio, "card": desc["card"],
+                "amps": len(w["amps"]), "sense": len(w["sense"]), "family": w["family"],
+                "key": w["key"], "method": "derived", "volume_cap_cdb": None,
+                "reasons": [], **gen.FIXTURE_DEVICES,
+            }
+            with open(os.path.join(state, "selfcheck.json"), "w") as fh:
+                json.dump({"record": rec, "machine": desc, "wiring": w}, fh)
+            with open(os.path.join(state, "selfcheck.bind"), "w") as fh:
+                fh.write(sgsc.bind_lines(rec))
+
+            walks = 0
+            real_walk = wiring.os.walk
+            real_listdir = wiring.os.listdir
+            i2c_scans = 0
+
+            def count_walk(path, *a, **k):
+                nonlocal walks
+                if os.path.realpath(path) == os.path.realpath(dt):
+                    walks += 1
+                return real_walk(path, *a, **k)
+
+            def count_listdir(path):
+                nonlocal i2c_scans
+                if os.path.realpath(path) == os.path.realpath(i2c_dir):
+                    i2c_scans += 1
+                return real_listdir(path)
+
+            real_read_dt = wiring.read_dt
+            real_audio_stack = wiring.audio_stack
+            with mock.patch.object(wiring.os, "walk", side_effect=count_walk), \
+                    mock.patch.object(wiring.os, "listdir", side_effect=count_listdir), \
+                    mock.patch.object(wiring, "read_dt", side_effect=lambda: real_read_dt(dt, sysfs=i2c_dir)), \
+                    mock.patch.object(wiring, "audio_stack",
+                                      side_effect=lambda s: real_audio_stack(s, root=dt, modules=os.path.join(d, "nomod"),
+                                                                             sysfs=os.path.join(d, "nosys"))), \
+                    mock.patch.object(wiring, "tuning_dump", return_value=f["tuning"]), \
+                    mock.patch.object(sgsc, "lv2_shadows", return_value=[]), \
+                    mock.patch.object(sgsc.wiring, "live_card", return_value=(0, desc["card"])), \
+                    mock.patch.object(sgsc.wiring, "speaker_devices", return_value=gen.FIXTURE_DEVICES), \
+                    mock.patch.object(sys, "argv", ["speakerguardd-selfcheck", "run", "--defer",
+                                                    "--state", state,
+                                                    "--deferred", os.path.join(d, "selfcheck.deferred"),
+                                                    "--params", params]):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = sgsc.main()
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("nothing to do", err.getvalue())
+            self.assertEqual(walks, 1, f"expected 1 DT walk across read_dt + audio_stack, got {walks}")
+            self.assertEqual(i2c_scans, 1, f"expected 1 i2c sysfs scan for 4 amps, got {i2c_scans}")
+            self.assertIsNone(wiring._phandle_cache)
+
+    def test_parse_run_args_matches_argparse_and_falls_back(self):
+        a = sgsc._parse_run_args(["run", "--defer", "--params", "/p", "--", "/t1", "/t2"])
+        self.assertIsNotNone(a)
+        self.assertEqual((a.cmd, a.defer, a.force, a.switch_interface, a.params, a.tuning),
+                         ("run", True, False, False, "/p", ["/t1", "/t2"]))
+        b = sgsc._parse_run_args(["run", "--force", "--switch-interface", "--params=/p",
+                                  "--state=/s", "--deferred=/d", "--tuning-cli=/c", "/t"])
+        self.assertIsNotNone(b)
+        self.assertEqual((b.force, b.switch_interface, b.params, b.state, b.deferred, b.tuning_cli, b.tuning),
+                         (True, True, "/p", "/s", "/d", "/c", ["/t"]))
+        # Missing --params, --help, unknown flags, or other subcommands fall back to argparse
+        for argv in ([], ["check", "--params", "/p"], ["run"], ["run", "--defer", "--help"],
+                     ["run", "--params"], ["run", "--unknown", "--params", "/p"]):
+            self.assertIsNone(sgsc._parse_run_args(argv), argv)
+
+
 if __name__ == "__main__":
     unittest.main()

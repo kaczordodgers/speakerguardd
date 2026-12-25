@@ -4377,10 +4377,12 @@ class Microphone(Base):
         self.assertIn("speakerguardd-provision.service", after)
         self.assertIn("Before=systemd-user-sessions.service", lines)
         self.assertIn("WantedBy=multi-user.target", lines)
-        # the speaker units keep their gate
-        for u in ("speakerguardd-provision.service", "speakerguardd-selfcheck.service", "speakerguardd-seat.service"):
+        # the speaker units keep their gate (selfcheck relies on provisioning's /run marker)
+        for u in ("speakerguardd-provision.service", "speakerguardd-seat.service"):
             with open(os.path.join(HERE, "..", "systemd", u)) as fh:
                 self.assertIn("ExecCondition=/usr/libexec/speakerguardd/speakerguardd-gate prepare\n", fh.read())
+        with open(os.path.join(HERE, "..", "systemd", "speakerguardd-selfcheck.service")) as fh:
+            self.assertIn("ConditionPathExists=/run/speakerguardd-graph/speakerguardd-owns-speakers\n", fh.read())
 
     def test_the_constants_are_the_engines(self):
         import wiring
@@ -4554,8 +4556,10 @@ class Units(unittest.TestCase):
         self.assertIn("ExecStart=/usr/libexec/speakerguardd/speakerguardd-provision sleep --unit speakerguardd.service", slp)
         self.assertIn("ExecStop=/usr/libexec/speakerguardd/speakerguardd-provision wake --unit speakerguardd.service", slp)
         self.assertIn("ExecCondition=/usr/libexec/speakerguardd/speakerguardd-gate v2", sup)
-        for u in (chk, prv, self.unit("speakerguardd-seat.service")):
+        for u in (prv, self.unit("speakerguardd-seat.service")):
             self.assertIn("ExecCondition=/usr/libexec/speakerguardd/speakerguardd-gate prepare", u)
+        self.assertIn("ConditionPathExists=/run/speakerguardd-graph/speakerguardd-owns-speakers", chk)
+        self.assertFalse([l for l in chk if l.startswith("ExecCondition=")])
         # bursts of seat0 rewrites (a crash-looping greeter) must not stop the .path
         self.assertIn("StartLimitIntervalSec=0", self.unit("speakerguardd-seat.service"))
         self.assertIn("ExecStartPost=/usr/libexec/speakerguardd/speakerguardd-provision activate --graph-unit speakerguardd-graph.service", chk)
@@ -4589,6 +4593,47 @@ class Units(unittest.TestCase):
         # only provisioning writes (systemd loads it before ExecCondition=).
         for u in (sup, chk, ses, swt):
             self.assertIn("EnvironmentFile=-/etc/speakerguardd/speakerguardd.conf", u)
+
+    def test_selfcheck_unit_avoids_redundant_gate_and_verifies_with_systemd(self):
+        """speakerguardd-selfcheck.service stays Before=systemd-user-sessions.service
+        to keep WirePlumber off the raw PCMs, but skips in PID 1 via
+        provisioning's /run marker instead of running speakerguardd-gate prepare
+        a second time after speakerguardd-provision.service."""
+        chk = self.unit("speakerguardd-selfcheck.service")
+        self.assertIn("ConditionPathExists=/run/speakerguardd-graph/speakerguardd-owns-speakers", chk)
+        self.assertFalse([l for l in chk if l.startswith("ExecCondition=")], chk)
+        analyze = shutil.which("systemd-analyze")
+        if not analyze:
+            self.skipTest("systemd-analyze not available")
+        import subprocess
+        systemd_dir = os.path.join(HERE, "..", "systemd")
+        with tempfile.TemporaryDirectory(prefix="sgv2-verify-") as root:
+            unit_dir = os.path.join(root, "usr", "lib", "systemd", "system")
+            libexec = os.path.join(root, "usr", "libexec", "speakerguardd")
+            usr_bin = os.path.join(root, "usr", "bin")
+            os.makedirs(unit_dir)
+            os.makedirs(libexec)
+            os.makedirs(usr_bin)
+            for name in os.listdir(systemd_dir):
+                if name.endswith((".service", ".path")):
+                    shutil.copy2(os.path.join(systemd_dir, name), os.path.join(unit_dir, name))
+            for exe in (os.path.join(libexec, "speakerguardd-gate"),
+                        os.path.join(libexec, "speakerguardd-provision"),
+                        os.path.join(libexec, "speakerguardd-selfcheck"),
+                        os.path.join(libexec, "speakerguardd-session"),
+                        os.path.join(usr_bin, "speakerguardd")):
+                with open(exe, "w") as f:
+                    f.write("#!/bin/sh\nexit 0\n")
+                os.chmod(exe, 0o755)
+            r = subprocess.run(
+                [analyze, "verify", f"--root={root}", "--man=no",
+                 os.path.join(unit_dir, "speakerguardd-selfcheck.service"),
+                 os.path.join(unit_dir, "speakerguardd-switchtest.service"),
+                 os.path.join(unit_dir, "speakerguardd.service")],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertEqual(r.stderr.strip(), "", r.stderr)
 
 
 class SpatialProvisionTest(Base):

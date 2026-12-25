@@ -117,16 +117,12 @@ speakers stay at the kernel's own limit; reason on stderr), 2 cannot run
 "kernel", "params_sha256", "wiring_hash", "steps": [{"name", "result",
 "detail"}]}.
 """
-import argparse
 import errno
 import fcntl
 import hashlib
-import itertools
 import json
-import math
 import os
 import re
-import shutil
 import struct
 import subprocess
 import sys
@@ -139,6 +135,18 @@ sys.path.insert(0, HERE)
 # into the package's directory, where nothing owns it and it outlives the package.
 sys.dont_write_bytecode = True
 import wiring  # noqa: E402
+
+
+def __getattr__(name):
+    # Heavy stdlib modules only needed by `verify` (never on the normal-boot
+    # `run --defer` fast path); loaded on demand so callers and tests accessing
+    # module attributes (e.g. `sgsc.shutil`) still find them transparently.
+    if name == "shutil":
+        import shutil as _shutil
+
+        globals()["shutil"] = _shutil
+        return _shutil
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # 2: the record carries the derived machine description (report "machine").
 # 3: the description carries speaker_irq (the speaker sink's period-interrupt
@@ -513,6 +521,8 @@ def check_registers(w):
 
 
 def stats(raw, n):
+    import math
+
     f = len(raw) // (2 * n)
     if f == 0:
         return None
@@ -796,6 +806,9 @@ def switch_codes(n):
     J316s and J616s: with several switches off at once (V and I of one amp
     included) every channel reads as with one switch off (speakerguardd#102).
     k = 0 (one switch at a time) when coding saves no capture."""
+    import itertools
+    import math
+
     k = 2
     while math.comb(k, 2) < n:
         k += 1
@@ -1160,19 +1173,20 @@ def run_locked(args):
     report = {"record": rec}
     errs = []
     try:
-        # Checked on every boot, before a bound pass is reused: the plugin a
-        # session loads must be the packaged one.
-        for path, why in lv2_shadows():
-            errs.append(f"an unpackaged sgv2 LV2 plugin is at {path} ({why}); PipeWire would load it instead of "
-                        f"the packaged one. Remove it (a leftover hand install) and reboot")
-        rec["params_sha256"] = sha256(args.params)
-        hw, w, desc, derr = derive_live(args)
-        errs += derr
-        if blob_rate(args.params) != w["rate"]:
-            errs.append(f"the parameters are compiled for {blob_rate(args.params)} Hz, the tuning's graph runs at {w['rate']} Hz")
-        report["machine"] = desc
-        rec.update(board=hw["board"], wiring=w["hash"], amps=len(w["amps"]), sense=len(w["sense"]),
-                   family=w["family"], key=w["key"], method=w["method"], audio=audio_of(hw))
+        with wiring.cache_phandles():
+            # Checked on every boot, before a bound pass is reused: the plugin a
+            # session loads must be the packaged one.
+            for path, why in lv2_shadows():
+                errs.append(f"an unpackaged sgv2 LV2 plugin is at {path} ({why}); PipeWire would load it instead of "
+                            f"the packaged one. Remove it (a leftover hand install) and reboot")
+            rec["params_sha256"] = sha256(args.params)
+            hw, w, desc, derr = derive_live(args)
+            errs += derr
+            if blob_rate(args.params) != w["rate"]:
+                errs.append(f"the parameters are compiled for {blob_rate(args.params)} Hz, the tuning's graph runs at {w['rate']} Hz")
+            report["machine"] = desc
+            rec.update(board=hw["board"], wiring=w["hash"], amps=len(w["amps"]), sense=len(w["sense"]),
+                       family=w["family"], key=w["key"], method=w["method"], audio=audio_of(hw))
         # gate.json's cap on the operating volume, if any. The volume itself
         # is the machine's: the supervisor reads the card's ceiling (the amp
         # volumes' TLV maximum) under the grant, grants only at it, and only
@@ -1401,8 +1415,9 @@ def cmd_pending(args):
 
 def cmd_check(args):
     b = read_bind(os.path.join(args.state, "selfcheck.bind"))
-    hw = wiring.read_dt()
-    want = {"board": hw["board"], "kernel": os.uname().release, "params_sha256": sha256(args.params), "audio": audio_of(hw)}
+    with wiring.cache_phandles():
+        hw = wiring.read_dt()
+        want = {"board": hw["board"], "kernel": os.uname().release, "params_sha256": sha256(args.params), "audio": audio_of(hw)}
     bad = [k for k, v in want.items() if b.get(k) != v]
     if b.get("result") != "pass" or bad or not report_matches(os.path.join(args.state, "selfcheck.json"), b):
         log(f"no passing self-check for this kernel and these parameters (result {b.get('result')}, stale {bad})")
@@ -1562,8 +1577,9 @@ def verify_hardware(args):
     if not os.path.exists(args.params):
         raise Cannot(f"no parameter blob at {args.params}: provision first")
     b = read_bind(os.path.join(args.state, "selfcheck.bind"))
-    hw = wiring.read_dt()
-    want = {"board": hw["board"], "kernel": os.uname().release, "params_sha256": sha256(args.params), "audio": audio_of(hw)}
+    with wiring.cache_phandles():
+        hw = wiring.read_dt()
+        want = {"board": hw["board"], "kernel": os.uname().release, "params_sha256": sha256(args.params), "audio": audio_of(hw)}
     if not b:
         raise Cannot("the silent hardware self-check has not run (speakerguardd-selfcheck run)")
     stale = [k for k, v in want.items() if b.get(k) != v]
@@ -1609,9 +1625,14 @@ def _runuser_prefix(uid, name):
     PATH omits /usr/sbin (e.g. Debian's default sudo secure_path)."""
     if os.getuid() == uid:
         return []
+    sh = globals().get("shutil")
+    if sh is None:
+        import shutil as sh
+
+        globals()["shutil"] = sh
     runuser = (
-        shutil.which("runuser")
-        or shutil.which("runuser", path="/usr/sbin:/sbin")
+        sh.which("runuser")
+        or sh.which("runuser", path="/usr/sbin:/sbin")
         or "runuser"
     )
     return [runuser, "-u", name, "--"]
@@ -1886,7 +1907,62 @@ def cmd_generate(args):
     return 0
 
 
+class _RunArgs:
+    __slots__ = ("cmd", "params", "state", "tuning_cli", "force", "defer", "deferred", "switch_interface", "tuning")
+
+    def __init__(self):
+        self.cmd = "run"
+        self.params = None
+        self.state = STATE
+        self.tuning_cli = "aurora-speaker-tuning"
+        self.force = False
+        self.defer = False
+        self.deferred = DEFERRED
+        self.switch_interface = False
+        self.tuning = []
+
+
+def _parse_run_args(argv):
+    """Fast-path CLI parser for `run` (the boot unit's ExecStart), avoiding
+    importing argparse and shutil on every boot. Falls back to argparse for
+    --help, missing --params, unknown flags, or other subcommands."""
+    if not argv or argv[0] != "run":
+        return None
+    args = _RunArgs()
+    i, n = 1, len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            args.tuning.extend(argv[i + 1 :])
+            break
+        if tok == "--force":
+            args.force = True
+        elif tok == "--defer":
+            args.defer = True
+        elif tok == "--switch-interface":
+            args.switch_interface = True
+        elif tok in ("--params", "--state", "--tuning-cli", "--deferred"):
+            if i + 1 >= n:
+                return None
+            setattr(args, tok[2:].replace("-", "_"), argv[i + 1])
+            i += 1
+        elif tok.startswith(("--params=", "--state=", "--tuning-cli=", "--deferred=")):
+            k, v = tok.split("=", 1)
+            setattr(args, k[2:].replace("-", "_"), v)
+        elif tok.startswith("-"):
+            return None
+        else:
+            args.tuning.append(tok)
+        i += 1
+    return args if args.params else None
+
+
 def main():
+    fast = _parse_run_args(sys.argv[1:])
+    if fast is not None:
+        return cmd_run(fast)
+    import argparse
+
     ap = argparse.ArgumentParser(prog="speakerguardd-selfcheck")
     ap.add_argument("cmd", choices=["run", "pending", "check", "generate", "verify",
                                     "mic", "mic-probe", "audio-fingerprint"])
@@ -1920,7 +1996,8 @@ def main():
     args = ap.parse_args()
     if args.cmd == "audio-fingerprint":
         try:
-            print(audio_of(wiring.read_dt()))
+            with wiring.cache_phandles():
+                print(audio_of(wiring.read_dt()))
         except (OSError, ValueError, wiring.Refused):
             return 1
         return 0
