@@ -52,7 +52,10 @@
 //!
 //! `instantiate` also turns transparent huge pages off for the host process
 //! ([`thp`]): khugepaged collapsing the heap blocks the data thread long
-//! enough to overrun its cycle.
+//! enough to overrun its cycle. While active, a non-real-time watcher raises
+//! the data thread's utilization floor ([`uclamp`]) so `schedutil` does not
+//! leave it at the lowest CPU clock, and restores it on `deactivate`,
+//! `cleanup`, or when `run` stops being called.
 
 pub mod attach;
 pub mod gate;
@@ -63,6 +66,7 @@ pub mod preroll;
 pub mod spatial;
 pub mod thp;
 pub mod ttl;
+pub mod uclamp;
 pub mod voicing;
 
 use core::ffi::{c_char, c_void};
@@ -313,6 +317,8 @@ struct Instance {
     /// and what the unit models since: `(seq, level)` for the ack.
     drive_req: Option<Option<(u32, i32)>>,
     drive_ack: (u32, i32),
+    /// Utilization floor for the data-loop thread while a stream is active.
+    floor: uclamp::Floor,
 }
 
 fn env_or(var: &str, default: String) -> String {
@@ -377,6 +383,7 @@ unsafe extern "C" fn instantiate(
         sense_state: page::SENSE_UNBOUND,
         drive_req: None,
         drive_ack: (0, 0),
+        floor: uclamp::Floor::new(),
     });
     Box::into_raw(instance).cast()
 }
@@ -392,6 +399,9 @@ unsafe extern "C" fn connect_port(handle: *mut c_void, port: u32, data: *mut c_v
 unsafe extern "C" fn activate(handle: *mut c_void) {
     // SAFETY: the host passes the handle `instantiate` returned.
     let instance = unsafe { &mut *handle.cast::<Instance>() };
+    // PipeWire's filter-graph reset calls `deactivate` then `activate` while
+    // paused; keep the floor dropped until `run` actually processes audio.
+    instance.floor.release();
     let provided = instance.attach.enter().and_then(|p| p.provided_for(instance.params_crc));
     instance.attach.leave();
     start_stream(instance.unit.as_dyn(), &handoff::SLOT, provided);
@@ -430,6 +440,7 @@ unsafe extern "C" fn run(handle: *mut c_void, frames: u32) {
     // SAFETY: the host passes the handle `instantiate` returned and has
     // connected every port to a buffer of at least `frames` samples.
     let instance = unsafe { &mut *handle.cast::<Instance>() };
+    instance.floor.ensure_current();
     let attach: *const attach::Attach = &instance.attach;
     // SAFETY: `attach` lives as long as the instance and is not touched
     // by `run_call`; the page stays mapped until `leave`.
@@ -640,6 +651,12 @@ fn finish_call(instance: &mut Instance, page: Option<&page::EnginePage>, frames:
     }
 }
 
+unsafe extern "C" fn deactivate(handle: *mut c_void) {
+    // SAFETY: the host passes the handle `instantiate` returned.
+    let instance = unsafe { &mut *handle.cast::<Instance>() };
+    instance.floor.release();
+}
+
 unsafe extern "C" fn cleanup(handle: *mut c_void) {
     // SAFETY: the handle came from `Box::into_raw` in `instantiate`.
     drop(unsafe { Box::from_raw(handle.cast::<Instance>()) });
@@ -657,7 +674,7 @@ macro_rules! descriptor {
             connect_port,
             activate: Some(activate),
             run,
-            deactivate: None,
+            deactivate: Some(deactivate),
             cleanup,
             extension_data,
         }
