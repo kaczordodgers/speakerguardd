@@ -1432,6 +1432,7 @@ def tuning_dump(cli_args, cli="aurora-speaker-tuning", strict=False):
 MIC_PCM_ID = "hpai"
 LPMIC_PCM_ID = "lpai"
 MIC_CARD_SUFFIX = "Mic"
+MIC_PCM_DEV = 0
 MIC_TRANSPORTS = {
     # sound/soc/apple/aop_audio.rs (the PDM microphones, T8103 to T6041)
     "apple,aop-audio": {"dma": "dma", "card": "HPAI", "dev": 0, "channels": 3, "rate": 48000},
@@ -1516,8 +1517,8 @@ def describe_mic(mic):
     if not 1 <= t["channels"] <= MIC_PLUGIN_MAX:
         raise Refused(f"no microphone plugin takes {t['channels']} channels")
     cards = [f"Apple{chassis}{MIC_CARD_SUFFIX}", f"Apple{chassis}{t['card']}"]
-    return {"key": chassis.lower(), "card": cards[0], "cards": cards, "dev": t["dev"],
-            "channels": t["channels"], "rate": t["rate"],
+    return {"key": chassis.lower(), "card": cards[0], "cards": cards, "dev": MIC_PCM_DEV,
+            "legacy_dev": t["dev"], "channels": t["channels"], "rate": t["rate"],
             "family": family_name(mic.get("machine_model"), mic.get("kind"))}
 
 
@@ -1562,13 +1563,16 @@ def live_lpmic_pcm(desc, proc="/proc/asound"):
 def live_mic_pcm(desc, proc="/proc/asound"):
     """The array's capture PCM device on the running card `desc` names: the
     card's capture PCM whose id is MIC_PCM_ID (as the speaker PCM is found
-    by its id), else the driver's fixed one if the card has it. None
-    without the card or the PCM."""
+    by its id), else the card's fixed one if the card has it (device 0 on
+    the standard Apple<chassis>Mic card, else the older kernel's device).
+    None without the card or the PCM."""
     pcms = _capture_pcms(os.path.join(proc, desc["card"]))
     for dev, pcm_id in pcms.items():
         if pcm_id == MIC_PCM_ID:
             return dev
-    return desc["dev"] if desc["dev"] in pcms else None
+    cards = desc.get("cards") or [desc["card"]]
+    fallback = desc["dev"] if desc["card"] == cards[0] else desc.get("legacy_dev", desc["dev"])
+    return fallback if fallback in pcms else None
 
 
 # The microphone blob's header (crates/sgv2-core/src/mic/artifact.rs), as

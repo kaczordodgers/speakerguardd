@@ -1621,7 +1621,8 @@ class Microphones(unittest.TestCase):
             t = wiring.mic_transport(fx)
             self.assertIn(t["dma"], fx["dma_names"])
             # the standard card name first, an older kernel's after it
-            self.assertEqual((d["key"], d["card"], d["dev"]), (m, f"Apple{fx['chassis']}Mic", t["dev"]))
+            self.assertEqual((d["key"], d["card"], d["dev"]), (m, f"Apple{fx['chassis']}Mic", wiring.MIC_PCM_DEV))
+            self.assertEqual(d["legacy_dev"], t["dev"])
             self.assertEqual(d["cards"], [d["card"], f"Apple{fx['chassis']}{t['card']}"])
             raw, chain, wp = gen.mic_pipewire_conf(d), gen.mic_chain_conf(d), gen.mic_wireplumber_conf(d)
             for text in (raw, chain, wp):
@@ -1700,6 +1701,27 @@ class Microphones(unittest.TestCase):
                 f.write("card: 0\ndevice: 1\nid: lpai\nname: LPMic (Low-Power Microphone)\n")
             self.assertEqual(wiring.live_lpmic_pcm(dict(d, card=d["cards"][0]), t), 1)
             self.assertIsNone(wiring.live_lpmic_pcm(dict(d, card=d["cards"][1]), t))
+
+    def test_standard_mic_card_uses_device_zero_and_keeps_legacy_fallback(self):
+        # Every Mac with the standard Apple<chassis>Mic card puts HQAI on PCM 0
+        # and LPMic on PCM 1 (Documentation/sound/soc/apple-microphones.rst);
+        # only the older AppleJ700AOP card put HQAI on PCM 1.
+        for m in self.with_mic():
+            d = gen.mic_machine(m)
+            self.assertTrue(d["card"].endswith("Mic"), (m, d["card"]))
+            self.assertEqual(d["dev"], 0, m)
+        d700 = gen.mic_machine("j700")
+        with tempfile.TemporaryDirectory() as t:
+            for card in d700["cards"]:
+                for dev in (0, 1):
+                    pcm = os.path.join(t, card, f"pcm{dev}c")
+                    os.makedirs(pcm)
+                    with open(os.path.join(pcm, "info"), "w") as f:
+                        f.write(f"card: 0\ndevice: {dev}\nid: AOP\n")
+            # Standard AppleJ700Mic without PCM ids falls back to device 0 (HQAI).
+            self.assertEqual(wiring.live_mic_pcm(dict(d700, card="AppleJ700Mic"), t), 0)
+            # Legacy AppleJ700AOP without PCM ids still falls back to device 1.
+            self.assertEqual(wiring.live_mic_pcm(dict(d700, card="AppleJ700AOP"), t), 1)
 
     def test_no_array_without_its_stream_or_its_card_name(self):
         fx = gen.fixture(self.with_mic()[0])["mic"]
