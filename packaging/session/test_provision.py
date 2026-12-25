@@ -1676,6 +1676,92 @@ class Graph(Base):
                 "api.alsa.path": "hw:1,1", "api.alsa.pcm.stream": "playback",
             }))
 
+    def test_mic_wireplumber_conf_covers_busy_pro_audio_and_non_acp_nodes(self):
+        import gen
+
+        def parse_matches(text):
+            block = re.search(r"matches\s*=\s*\[\n(.*?)\n\s*\]", text, re.S)
+            self.assertIsNotNone(block)
+            parsed = []
+            for body in re.findall(r"\{ ([^{}]+) \}", block.group(1)):
+                clause = {}
+                for key, raw in re.findall(r'([A-Za-z0-9._-]+)\s*=\s*("[^"]*"|\d+)', body):
+                    clause[key] = raw.strip('"')
+                parsed.append(clause)
+            return parsed
+
+        def matches_any(rules, props):
+            for clause in rules:
+                ok = True
+                for key, pat in clause.items():
+                    val = props.get(key)
+                    if val is None:
+                        ok = False
+                        break
+                    if pat.startswith("~"):
+                        if re.search(pat[1:], val) is None:
+                            ok = False
+                            break
+                    elif val != pat:
+                        ok = False
+                        break
+                if ok:
+                    return True
+            return False
+
+        desc = gen.mic_machine("j413")
+        with_lp = dict(desc, lpmic_dev=1)
+        with open(os.path.join(gen.PKG, "wireplumber", "61-sgv2-mic-j413.conf")) as f:
+            shipped = f.read()
+        for text, has_lp in ((gen.mic_wireplumber_conf(desc), False),
+                             (shipped, False),
+                             (gen.mic_wireplumber_conf(with_lp), True)):
+            rules = parse_matches(text)
+            # UCM and normal ACP/Pro Audio.
+            self.assertTrue(matches_any(rules, {
+                "api.alsa.path": "hw:AppleJ413Mic,0", "api.alsa.pcm.stream": "capture",
+            }))
+            self.assertTrue(matches_any(rules, {
+                "alsa.id": "AppleJ413Mic", "alsa.device": "0",
+                "api.alsa.path": "hw:0,0", "api.alsa.pcm.stream": "capture",
+            }))
+            # Pro Audio busy at probe: PipeWire omits alsa.device.
+            self.assertTrue(matches_any(rules, {
+                "alsa.id": "AppleJ413Mic", "api.alsa.path": "hw:0,0",
+                "api.alsa.pcm.stream": "capture", "device.profile.name": "pro-input-0",
+            }))
+            self.assertTrue(matches_any(rules, {
+                "alsa.id": "AppleJ413Mic", "api.alsa.path": "hw:3,0,0",
+                "api.alsa.pcm.stream": "capture",
+            }))
+            # Non-ACP nodes (api.alsa.use-acp = false): api.alsa.card.id + api.alsa.pcm.device.
+            self.assertTrue(matches_any(rules, {
+                "api.alsa.card.id": "AppleJ413Mic", "api.alsa.pcm.device": "0",
+                "api.alsa.path": "hw:0,0", "api.alsa.pcm.stream": "capture",
+            }))
+            # Low-power microphone PCM (lpai) when present.
+            for props in (
+                {"alsa.id": "AppleJ413Mic", "api.alsa.path": "hw:0,1",
+                 "api.alsa.pcm.stream": "capture", "device.profile.name": "pro-input-1"},
+                {"api.alsa.card.id": "AppleJ413Mic", "api.alsa.pcm.device": "1",
+                 "api.alsa.path": "hw:0,1", "api.alsa.pcm.stream": "capture"},
+            ):
+                self.assertEqual(matches_any(rules, props), has_lp)
+            # Negative cases: adjacent device number, opposite direction, wrong card.
+            self.assertFalse(matches_any(rules, {
+                "alsa.id": "AppleJ413Mic", "api.alsa.path": "hw:0,10", "api.alsa.pcm.stream": "capture",
+            }))
+            self.assertFalse(matches_any(rules, {
+                "alsa.id": "AppleJ413Mic", "api.alsa.path": "hw:0,0", "api.alsa.pcm.stream": "playback",
+            }))
+            self.assertFalse(matches_any(rules, {
+                "api.alsa.path": "hw:AppleJ413Mic,0", "api.alsa.pcm.stream": "playback",
+            }))
+            self.assertFalse(matches_any(rules, {
+                "api.alsa.card.id": "AppleJ413", "api.alsa.pcm.device": "0",
+                "api.alsa.path": "hw:0,0", "api.alsa.pcm.stream": "capture",
+            }))
+
     def test_raw_rules_for_every_user_from_the_start(self):
         """Provisioning writes the raw-PCM rules; every user's session links
         them, before the self-check has passed and when not the seat user."""
@@ -4152,7 +4238,7 @@ class Microphone(Base):
                 texts[sub] = f.read()
         self.assertNotIn("DEV=1", texts["pipewire"] + texts["chain"])
         self.assertIn('node.name          = "sgv2.mic.j316"', texts["chain"])
-        self.assertIn('{ api.alsa.path = "hw:AppleJ316Mic,1" }', texts["wireplumber"])
+        self.assertIn('{ api.alsa.path = "hw:AppleJ316Mic,1", api.alsa.pcm.stream = "capture" }', texts["wireplumber"])
 
     def test_an_older_kernel_card_keeps_its_name(self):
         self.mic_card(dev=1, pcm_id="lpai")
@@ -4173,7 +4259,7 @@ class Microphone(Base):
         with open(os.path.join(self.p.mic_graph, "pipewire", "sgv2-mic-j316.conf")) as f:
             self.assertIn('api.alsa.path          = "hw:CARD=AppleJ316HPAI,DEV=3"', f.read())
         with open(os.path.join(self.p.mic_graph, "wireplumber", "61-sgv2-mic-j316.conf")) as f:
-            self.assertIn('{ api.alsa.path = "hw:AppleJ316HPAI,3" }', f.read())
+            self.assertIn('{ api.alsa.path = "hw:AppleJ316HPAI,3", api.alsa.pcm.stream = "capture" }', f.read())
         # a kernel that does not name the PCM: the driver's own device
         shutil.rmtree(os.path.join(self.p.proc_asound, "AppleJ316HPAI"))
         self.mic_card(dev=0, pcm_id="AOP")

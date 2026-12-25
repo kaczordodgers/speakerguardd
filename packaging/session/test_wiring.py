@@ -1659,8 +1659,10 @@ class Microphones(unittest.TestCase):
             self.assertLess(gen.MIC_RAW_PRIORITY, gen.MIC_PRIORITY)
             self.assertIn(f'target.object      = "{gen.mic_names(m)["raw"]}"', pw)
             # WirePlumber's own node on that PCM is the one switched off
-            self.assertIn(f'{{ api.alsa.path = "hw:{d["card"]},{d["dev"]}" }}', wp)
-            self.assertIn(f'{{ alsa.id = "{d["card"]}", alsa.device = {d["dev"]} }}', wp)
+            self.assertIn(f'{{ api.alsa.path = "hw:{d["card"]},{d["dev"]}", api.alsa.pcm.stream = "capture" }}', wp)
+            self.assertIn(f'{{ alsa.id = "{d["card"]}", alsa.device = {d["dev"]}, api.alsa.pcm.stream = "capture" }}', wp)
+            self.assertIn(f'{{ alsa.id = "{d["card"]}", api.alsa.path = "~^hw:[0-9]+,{d["dev"]}(,|$)", api.alsa.pcm.stream = "capture" }}', wp)
+            self.assertIn(f'{{ api.alsa.card.id = "{d["card"]}", api.alsa.pcm.device = {d["dev"]}, api.alsa.pcm.stream = "capture" }}', wp)
             self.assertIn("node.disabled = true", wp)
             self.assertNotIn("software-dsp", wp.split("monitor.alsa.rules")[1])
 
@@ -1676,8 +1678,10 @@ class Microphones(unittest.TestCase):
             self.assertNotIn("lpai", raw + chain)
             self.assertNotIn(",DEV=7", raw + chain)
             # WirePlumber's own node on the lpai PCM is switched off too
-            self.assertIn(f'{{ api.alsa.path = "hw:{d["card"]},7" }}', wp)
-            self.assertIn(f'{{ alsa.id = "{d["card"]}", alsa.device = 7 }}', wp)
+            self.assertIn(f'{{ api.alsa.path = "hw:{d["card"]},7", api.alsa.pcm.stream = "capture" }}', wp)
+            self.assertIn(f'{{ alsa.id = "{d["card"]}", alsa.device = 7, api.alsa.pcm.stream = "capture" }}', wp)
+            self.assertIn(f'{{ alsa.id = "{d["card"]}", api.alsa.path = "~^hw:[0-9]+,7(,|$)", api.alsa.pcm.stream = "capture" }}', wp)
+            self.assertIn(f'{{ api.alsa.card.id = "{d["card"]}", api.alsa.pcm.device = 7, api.alsa.pcm.stream = "capture" }}', wp)
             # a card without one
             self.assertNotIn(f'"hw:{d["card"]},7"', gen.mic_wireplumber_conf(dict(d, lpmic_dev=None)))
 
