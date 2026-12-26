@@ -187,3 +187,22 @@ fn another_board_rate_or_geometry_is_silence_with_health_set() {
     }
     assert!(mic::instantiate_offline(Some(&b), "j000", 48_000.0, 5).is_null());
 }
+
+/// PipeWire's filter graph connects the ports, activates, and reads the
+/// latency it announces to applications before it ever calls `run`.
+#[test]
+fn the_latency_is_known_once_activated() {
+    let d = mic_descriptor(3);
+    for (bytes, want) in [(Some(blob("j000")), 959.0f32), (None, 0.0)] {
+        let h = mic::instantiate_offline(bytes.as_deref(), "j000", 48_000.0, 3);
+        let mut latency = -1.0f32;
+        unsafe {
+            // a host may also activate before it connects the port
+            (d.activate.unwrap())(h);
+            (d.connect_port)(h, 4, (&mut latency as *mut f32).cast());
+            (d.activate.unwrap())(h);
+            (d.cleanup)(h);
+        }
+        assert_eq!(latency, want);
+    }
+}

@@ -119,6 +119,13 @@ unsafe extern "C" fn activate(h: *mut c_void) {
     // SAFETY: LV2 serializes activate/run for this live instance handle.
     if let Some(i) = unsafe { h.cast::<Instance>().as_mut() } {
         i.mic.reset();
+        // PipeWire's filter graph reads the latency right after activate,
+        // before the first run, and tells applications what it finds.
+        let latency = i.ports[i.mics + 1];
+        if !latency.is_null() {
+            // SAFETY: a connected control output points to one writable f32.
+            unsafe { *latency = i.mic.latency() as f32 };
+        }
     }
 }
 
