@@ -3,14 +3,16 @@ Description=Wait briefly for first-boot speaker protection before the desktop st
 Documentation=https://github.com/aurora-silicon/speakerguardd/blob/v2/docs/NEW-PLATFORM.md
 # Only while aurora-speaker-upgrade is actively preparing this Mac's speakers
 # on an online first boot; skipped in PID 1 on every normal boot and when
-# offline. Ordered after PipeWire so the live verification step can run on
-# the user's already-started PipeWire without restarting it, and before the
-# graphical session starts so speakers are owned by speakerguardd v2 and set
-# as default output before the desktop is shown.
+# offline. Before the graphical session starts so speakers are owned by
+# speakerguardd v2 and set as default output before the desktop is shown.
+# No After= on PipeWire, WirePlumber or the units around them: systemd waits
+# for After= before it looks at the condition, so a skipped unit would still
+# hold the desktop until audio is up, and through the whole switch test on the
+# first boot after a kernel or tuning change. Wants= starts PipeWire beside
+# this wait, and wait-ready itself waits for the end of the preparation.
 ConditionPathExists=/run/speakerguardd-graph/preparing.state
 ConditionUser=!root
 Wants=pipewire.service
-After=pipewire.service wireplumber.service speakerguardd-graph.service speakerguardd-session.service
 Before=gnome-session-pre.target plasma-workspace-pre.target graphical-session-pre.target
 
 [Service]

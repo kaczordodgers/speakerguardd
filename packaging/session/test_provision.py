@@ -4567,6 +4567,10 @@ class Units(unittest.TestCase):
         self.assertIn("ConditionPathExists=/run/speakerguardd-graph/preparing.state", ready)
         self.assertIn("Before=gnome-session-pre.target plasma-workspace-pre.target graphical-session-pre.target", ready)
         self.assertIn("WantedBy=graphical-session-pre.target", ready)
+        # systemd waits for After= even when the condition then skips the unit:
+        # an order after the audio units would hold every desktop for them.
+        self.assertIn("Wants=pipewire.service", ready)
+        self.assertEqual([l for l in ready if l.startswith("After=")], [])
         # RT priority drop-ins for PipeWire / WirePlumber / user@.service
         units = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd")
         with open(os.path.join(units, "user@.service.d", "50-speakerguardd-rt.conf")) as f:
