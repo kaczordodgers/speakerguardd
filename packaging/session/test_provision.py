@@ -342,19 +342,177 @@ class Provision(Base):
             self.assertEqual([n for n in os.listdir(d) if ".new" in n], [])
         self.assertEqual(self.run_(), 0)
 
-    def test_a_full_disk_never_keeps_what_changed(self):
-        # Another seat user, and another tuning: the old files say something
-        # else, so the speakers fail closed as on any other error.
-        for change in (lambda: self.patch(prov, "regular_users", lambda rng: ["root"]),
-                       lambda: self.ctl({"build": "25H1"})):
+    def test_full_disk_first_wake_after_login_autologin_and_single_user(self):
+        # Boot -> login -> full disk -> wake on an autologin or single-user
+        # desktop (no greeter handover): boot resolves seat_how before any
+        # seat0 session exists, and wake sees seat0.
+        for label, setup_boot, run_seat_before_fill in (
+            ("first boot, only regular user, no seat-user yet", lambda: None, False),
+            ("automatic login", lambda: self.patch(prov, "autologin_user", lambda etc: ME.pw_name), True),
+            ("last seat0 user", lambda: (os.makedirs(self.p.state, exist_ok=True),
+                                         prov.write_atomic(self.p.seat_last, ME.pw_name + "\n")), True),
+        ):
+            with self.subTest(label):
+                for f in (self.p.conf, self.p.params, self.p.bind, self.p.report, self.p.seat_last):
+                    prov.unlink(f)
+                self.patch(prov, "seat0_user", lambda rng: None)
+                self.patch(prov, "autologin_user", lambda etc: None)
+                setup_boot()
+                # 1. Boot (no seat0 session yet)
+                self.assertEqual(self.run_(), 0)
+                self.assertNotEqual(self.record()["seat_how"], "seat0")
+                # 2. Login on seat0 (no handover needed: provisioned == user)
+                self.patch(prov, "seat0_user", lambda rng: ME.pw_name)
+                if run_seat_before_fill:
+                    with mock.patch.object(prov, "refresh_seat_session"):
+                        self.assertIs(prov.seat_round(self.args("seat"), self.p), False)
+                files = (self.p.conf, self.p.params, self.p.bind, self.p.report)
+                before = [pathlib.Path(f).read_bytes() for f in files]
+                # 3. Disk fills, then 4. Wake
+                with self.full_disk(), mock.patch.object(prov.time, "strftime", lambda *a: "later"):
+                    self.assertEqual(self.run_(), 0)
+                    # Seat refresh on an already-full disk must not fail on seat-user either
+                    with mock.patch.object(prov, "refresh_seat_session"):
+                        self.assertIs(prov.seat_round(self.args("seat"), self.p), False)
+                self.assertEqual([pathlib.Path(f).read_bytes() for f in files], before)
+                for d in (self.p.etc, self.p.state):
+                    self.assertEqual([n for n in os.listdir(d) if ".new" in n], [])
+
+    def test_full_disk_first_wake_after_login_greeter_handover(self):
+        # Boot -> greeter handover login (including to a second user) -> full
+        # disk -> wake on a display-manager desktop: handover updates
+        # speakerguardd.conf via rehost_conf() without rewriting provision.json.
+        users = {
+            ME.pw_name: ME,
+            "bob": types.SimpleNamespace(pw_name="bob", pw_uid=ME.pw_uid + 1, pw_gid=ME.pw_gid,
+                                         pw_dir="/tmp", pw_shell="/bin/bash"),
+            "gdm-greeter": types.SimpleNamespace(pw_name="gdm-greeter", pw_uid=60578, pw_gid=60578,
+                                                 pw_dir="/nonexistent", pw_shell="/usr/bin/nologin"),
+        }
+        self.patch(prov, "by_name", lambda n: users.get(n))
+        self.patch(prov.pwd, "getpwnam", lambda n: users[n])
+        self.patch(prov, "regular_users", lambda rng: sorted([ME.pw_name, "bob"]))
+        self.patch(prov, "starts_at_boot", lambda u: True)
+        self.patch(prov, "unit_state", lambda u: ("active", False, 77))
+        self.patch(prov, "session_stop", lambda *a, **k: {"stopped": [], "killed": [], "stuck": [], "seconds": 0.0})
+        self.patch(prov, "session_start", lambda *a, **k: [])
+        self.patch(prov, "refresh_session", lambda *a, **k: None)
+        self.patch(prov, "restart_released", lambda *a, **k: None)
+        self.patch(prov, "restore_stopped_sockets", lambda *a, **k: [])
+        self.patch(prov, "ensure_pipewire_graph_requirement", lambda *a, **k: None)
+        self.patch(prov, "late_session", lambda uid: os.path.join(self.t, "no-late"))
+        real_run = prov.subprocess.run
+
+        def fake_run(cmd, **kw):
+            if cmd and cmd[0] == "systemctl":
+                return prov.subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(cmd, **kw)
+        self.patch(prov.subprocess, "run", fake_run)
+
+        # 1. Boot with previous user ME
+        os.makedirs(self.p.state, exist_ok=True)
+        prov.write_atomic(self.p.seat_last, ME.pw_name + "\n")
+        self.assertEqual(self.run_(), 0)
+        self.assertEqual(self.record()["seat_user"], ME.pw_name)
+        self.assertEqual(self.record()["seat_how"], "last seat0 user")
+        os.makedirs(self.p.graph, exist_ok=True)
+        prov.write_atomic(self.p.graph_state, f"result=pass\nuser={ME.pw_name}\n")
+
+        # 2a. Greeter takes seat0; wake while still at the greeter on full disk
+        self.patch(prov, "seat0_greeter", lambda: "gdm-greeter")
+        self.assertIs(prov.seat_round(self.args("seat"), self.p), True)
+        self.assertEqual(prov.read_kv(self.p.conf)["SGV2_USER"], "gdm-greeter")
+        files = (self.p.conf, self.p.params, self.p.bind, self.p.report)
+        before = [pathlib.Path(f).read_bytes() for f in files]
+        with self.full_disk(), mock.patch.object(prov.time, "strftime", lambda *a: "later"):
             self.assertEqual(self.run_(), 0)
-            change()
-            with self.full_disk():
-                self.assertEqual(self.run_(), 1)
-            for f in (self.p.conf, self.p.params):
-                self.assertFalse(os.path.exists(f), f)
-            self.patch(prov, "regular_users", lambda rng: [ME.pw_name])
-            self.ctl({})
+        self.assertEqual([pathlib.Path(f).read_bytes() for f in files], before)
+
+        # 2b. Second user bob logs in through the greeter (handover updates
+        # speakerguardd.conf and seat-user, leaves provision.json on boot's ME)
+        self.patch(prov, "seat0_greeter", lambda: None)
+        self.patch(prov, "seat0_user", lambda rng: "bob")
+        self.assertIs(prov.seat_round(self.args("seat"), self.p), True)
+        self.assertEqual(prov.read_kv(self.p.conf)["SGV2_USER"], "bob")
+        self.assertEqual(self.record()["seat_user"], ME.pw_name)
+
+        # 3. Disk fills, then 4. Wake as bob
+        files_with_last = (*files, self.p.seat_last)
+        before_bob = [pathlib.Path(f).read_bytes() for f in files_with_last]
+        with self.full_disk(), mock.patch.object(prov.time, "strftime", lambda *a: "later2"):
+            self.assertEqual(self.run_(), 0)
+        self.assertEqual([pathlib.Path(f).read_bytes() for f in files_with_last], before_bob)
+        for d in (self.p.etc, self.p.state):
+            self.assertEqual([n for n in os.listdir(d) if ".new" in n], [])
+
+        # 5. Another user on seat0 without handover still fails closed even
+        # though provision.json still holds ME from boot.
+        self.patch(prov, "seat0_user", lambda rng: ME.pw_name)
+        with self.full_disk():
+            self.assertEqual(self.run_(), 1)
+        for f in (self.p.conf, self.p.params):
+            self.assertFalse(os.path.exists(f), f)
+
+    def test_a_full_disk_never_keeps_what_changed(self):
+        # Another seat user, another blob, another model, or another tuning /
+        # volume-limit configuration: the old files say something else, so the
+        # speakers fail closed and never keep a stale limit.
+        import gen
+        for label, change, reset in (
+            ("seat user", lambda: self.patch(prov, "regular_users", lambda rng: ["root"]),
+             lambda: self.patch(prov, "regular_users", lambda rng: [ME.pw_name])),
+            ("macos build", lambda: self.ctl({"build": "25H1"}), lambda: self.ctl({})),
+            ("tuning digest / limits", lambda: self.ctl({"digest": "d2"}), lambda: self.ctl({})),
+            ("speaker identity / aid", lambda: self.ctl({"aid": "AID10"}), lambda: self.ctl({})),
+            ("model / board", lambda: (self.board("j314s"), self.ctl({"board": "j314s"})),
+             lambda: (self.board("j316s"), self.ctl({}))),
+            ("tampered blob", self.tamper, lambda: None),
+        ):
+            with self.subTest(label):
+                self.assertEqual(self.run_(), 0)
+                change()
+                with self.full_disk():
+                    # If recompilation is triggered on a real full disk, the
+                    # compiler cannot write params.bin either; also test with
+                    # compile_blob raising ENOSPC on blob tamper.
+                    if label == "tampered blob":
+                        with mock.patch.object(prov, "compile_blob",
+                                               side_effect=OSError(28, "No space left on device")):
+                            self.assertEqual(self.run_(), 1)
+                    else:
+                        self.assertEqual(self.run_(), 1)
+                for f in (self.p.conf, self.p.params):
+                    self.assertFalse(os.path.exists(f), f"{label}: {f}")
+                reset()
+        # Voicing / volume-curve policy flip: refused even if params.bin were unchanged
+        self.patch(gen, "voicing_enabled", lambda board: False)
+        self.assertEqual(self.run_(), 0)
+        self.patch(gen, "voicing_enabled", lambda board: True)
+        with self.full_disk():
+            self.assertEqual(self.run_(), 1)
+        self.patch(gen, "voicing_enabled", lambda board: False)
+
+    def test_full_disk_edge_cases_malformed_files_and_rename_cleanup(self):
+        # Non-dict provision.json fails cleanly (no uncaught AttributeError).
+        for bad_json in ("[]", "null"):
+            with self.subTest(bad_json=bad_json):
+                self.assertEqual(self.run_(), 0)
+                prov.write_atomic(self.p.report, bad_json, mode=0o600)
+                with self.full_disk():
+                    self.assertEqual(self.run_(), 1)
+        # Single-line speakerguardd.conf fails closed cleanly (no IndexError).
+        self.assertEqual(self.run_(), 0)
+        prov.write_atomic(self.p.conf, prov.GENERATED + " on earlier")
+        with self.full_disk():
+            self.assertEqual(self.run_(), 1)
+        for f in (self.p.conf, self.p.params):
+            self.assertFalse(os.path.exists(f), f)
+        # write_atomic cleans up its temporary file when os.rename fails.
+        target = os.path.join(self.t, "atomic-target")
+        with mock.patch.object(prov.os, "rename", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                prov.write_atomic(target, "hello\n")
+        self.assertEqual([n for n in os.listdir(self.t) if ".new" in n], [])
 
     def test_recompiles_only_on_a_change(self):
         self.assertEqual(self.run_(), 0)

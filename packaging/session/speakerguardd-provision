@@ -341,29 +341,31 @@ def write_atomic(path, text, mode=0o644):
     tmp = f"{path}.new{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW, mode)
     try:
-        os.fchmod(fd, mode)
-        data = text.encode() if isinstance(text, str) else text
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise OSError("short write")
-            view = view[written:]
-        os.fsync(fd)
+        try:
+            os.fchmod(fd, mode)
+            data = text.encode() if isinstance(text, str) else text
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, path)
     except OSError:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
-    finally:
-        os.close(fd)
-    os.rename(tmp, path)
 
 
 def write_or_keep(path, text, says, mode=0o644):
     """write_atomic for a file that every start writes again. Each wake
     provisions again, and on a full disk nothing can be written: a file that
-    already says the same (`says`: its text without the time it was written)
-    then stays, and the start goes on. Any other failure to write raises."""
+    already says the same (`says`: its text without the fields that differ
+    between identical runs) then stays, and the start goes on. Any other
+    failure to write raises."""
     try:
         write_atomic(path, text, mode)
     except OSError as e:
@@ -735,8 +737,33 @@ def fail_closed(p, rec, reasons):
 
 def report_says(text):
     """A provisioning report without what differs between two runs that
-    found the same: when it ran, and whether it compiled."""
-    return {k: v for k, v in json.loads(text).items() if k not in ("time", "compiled")}
+    found the same: when it ran, whether it compiled, and the seat user
+    fields (handover updates speakerguardd.conf without rewriting this
+    file, and speakerguardd.conf is checked for the exact seat user)."""
+    d = json.loads(text)
+    if not isinstance(d, dict):
+        raise ValueError("provisioning report must be a JSON object")
+    return {k: v for k, v in d.items() if k not in ("time", "compiled", "seat_user", "seat_how")}
+
+
+def conf_says(text):
+    """A generated speakerguardd.conf without what differs when nothing
+    affecting the sound changed: the timestamp on line 1, and how the seat
+    user was resolved on line 4."""
+    if not text.startswith(GENERATED) or "\n" not in text:
+        raise ValueError("not a generated configuration")
+    body = text.split("\n", 1)[1]
+    return re.sub(r"(?m)^(# blob [0-9a-f]+; seat user \S+) \([^)\n]+\)\.$", r"\1.", body, count=1)
+
+
+def remember_seat_user(p, user):
+    """Record the active seat0 user for the next boot's fallback. Failing
+    here on a full disk only leaves that fallback hint unchanged and must
+    not fail provisioning or seat refresh."""
+    try:
+        write_or_keep(p.seat_last, user + "\n", str)
+    except OSError as e:
+        log(f"{p.seat_last} not updated ({e}); keeping the existing next-boot seat hint")
 
 
 def is_generated(path):
@@ -844,7 +871,7 @@ def run_speakers(args, p):
             rec.update(seat_user=user, seat_how=how)
             write_conf(p, conf_text(rec, key, user, pw.pw_uid, card, devices["speaker_dev"], p, src))
             if how == "seat0":
-                write_or_keep(p.seat_last, user + "\n", str)
+                remember_seat_user(p, user)
         write_raw_rules(p, card, devices, idx)
         rec["result"] = "pass"
     except NoSeatUser as e:
@@ -1338,7 +1365,7 @@ def write_conf(p, text):
         if not os.path.exists(keep):
             os.rename(p.conf, keep)
             log(f"{p.conf} was written by hand; kept as {keep}, and replaced")
-    write_or_keep(p.conf, text, lambda t: t.split("\n", 1)[1] if t.startswith(GENERATED) else None)
+    write_or_keep(p.conf, text, conf_says)
 
 
 def speaker_route(card):
@@ -2641,7 +2668,7 @@ def seat_round(args, p):
     if not host:
         return False
     if user:
-        write_atomic(p.seat_last, user + "\n")
+        remember_seat_user(p, user)
         if upgrade_seat_pending(getattr(args, "seat_pending", None)):
             unit = getattr(args, "upgrade_unit", UPGRADE_UNIT)
             if not starts_at_boot(unit):
