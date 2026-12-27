@@ -1492,6 +1492,14 @@ def refusal_key(identity, installer_dirs=collect.INSTALLER_BUNDLES, store_bundle
     return h.hexdigest()
 
 
+def _file_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
 def cmd_run(a):
     """run, plus the boot unit's refusal record: a Mac the self-check (or the
     collection) refused is not tried again at every boot, which would fetch,
@@ -1502,7 +1510,10 @@ def cmd_run(a):
     store = Store(a.store)
     identity = collect.Identity(a.adt)
     record = os.path.join(store.root, "refused.json")
-    key = refusal_key(identity, getattr(a, "installer_dirs", collect.INSTALLER_BUNDLES), store.bundle)
+    installer_dirs = getattr(a, "installer_dirs", collect.INSTALLER_BUNDLES)
+    stored_manifest = os.path.join(store.bundle, audio_tuning.MANIFEST)
+    manifest_before = _file_bytes(stored_manifest)
+    key = refusal_key(identity, installer_dirs, store.bundle)
     if getattr(a, "at_boot", False):
         try:
             with open(record) as f:
@@ -1521,6 +1532,8 @@ def cmd_run(a):
         clear_seat_pending(getattr(a, "seat_pending", None))
         with contextlib.suppress(Exception):
             store.ensure()
+            if _file_bytes(stored_manifest) != manifest_before:
+                key = refusal_key(identity, installer_dirs, store.bundle)
             fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w") as f:
                 json.dump({"key": key, "reason": str(e).splitlines()[0],

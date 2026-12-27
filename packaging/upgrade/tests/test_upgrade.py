@@ -917,6 +917,44 @@ class BootRefusalRecord(unittest.TestCase):
             self.assertEqual(self.calls, 2)
             self.assertFalse(os.path.exists(os.path.join(self.dir, "refused.json")))
 
+    def test_refusal_after_storing_or_updating_bundle_is_skipped_at_boot(self):
+        import types
+        up = self.up
+        up.refusal_key = self.saved[2]
+        store = up.Store(self.dir)
+        manifests = iter([
+            b'{"aid":"AID20","macos_build":"26B123"}',
+            b'{"aid":"AID20","macos_build":"26C1"}',
+        ])
+
+        def store_then_refuse(a):
+            self.calls += 1
+            os.makedirs(store.bundle, mode=0o700, exist_ok=True)
+            with open(os.path.join(store.bundle, up.audio_tuning.MANIFEST), "wb") as f:
+                f.write(next(manifests))
+            raise up.Refused("the speaker self-check refused this Mac (exit 1)")
+
+        up._cmd_run = store_then_refuse
+        args = lambda boot: types.SimpleNamespace(
+            store=self.dir, adt=None, at_boot=boot, installer_dirs=[],
+            seat_pending=os.path.join(self.dir, "seat-pending"),
+            notice=os.path.join(self.dir, "notice"),
+        )
+
+        # Fresh install: _cmd_run stores the bundle and then refuses; the next boot must skip.
+        with self.assertRaises(up.Refused):
+            up.cmd_run(args(True))
+        self.assertEqual(up.cmd_run(args(True)), up.EXIT_OK)
+        self.assertEqual(self.calls, 1)
+
+        # Manual retry replaces the stored bundle with a newer one and refuses again;
+        # the following boot must skip instead of repeating the refused switch once.
+        with self.assertRaises(up.Refused):
+            up.cmd_run(args(False))
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(up.cmd_run(args(True)), up.EXIT_OK)
+        self.assertEqual(self.calls, 2)
+
 
 class FirstBootNoSeatRetry(unittest.TestCase):
     """speakerguardd#274: first boot before a regular user exists (plasma-setup
