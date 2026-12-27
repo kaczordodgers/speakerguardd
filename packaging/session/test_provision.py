@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import pathlib
 import re
 import pwd
 import shutil
@@ -312,6 +313,48 @@ class Provision(Base):
         self.assertEqual(bind["macos_build"], "25G83")
         self.assertEqual(bind["params_sha256"], prov.sha256_file(self.p.params))
         self.assertTrue(prov.is_generated(self.p.conf))
+
+    def full_disk(self):
+        """No new file under /etc or /var/lib can be written (a rename needs
+        one); /run is a tmpfs and still takes them."""
+        real = os.write
+        state = tuple(os.path.join(d, "") for d in (self.p.etc, self.p.state))
+
+        def write(fd, data):
+            if os.readlink(f"/proc/self/fd/{fd}").startswith(state):
+                raise OSError(28, "No space left on device")
+            return real(fd, data)
+        return mock.patch.object(os, "write", write)
+
+    def test_a_full_disk_keeps_a_provisioning_that_did_not_change(self):
+        # Every wake provisions again, and nothing changed since the last run.
+        self.patch(prov, "seat0_user", lambda rng: ME.pw_name)
+        self.assertEqual(self.run_(), 0)
+        files = (self.p.conf, self.p.params, self.p.bind, self.p.report, self.p.seat_last)
+
+        def content():
+            return [pathlib.Path(f).read_bytes() for f in files]
+        before = content()
+        with self.full_disk(), mock.patch.object(prov.time, "strftime", lambda *a: "later"):
+            self.assertEqual(self.run_(), 0)
+        self.assertEqual(content(), before)
+        for d in (self.p.etc, self.p.state):
+            self.assertEqual([n for n in os.listdir(d) if ".new" in n], [])
+        self.assertEqual(self.run_(), 0)
+
+    def test_a_full_disk_never_keeps_what_changed(self):
+        # Another seat user, and another tuning: the old files say something
+        # else, so the speakers fail closed as on any other error.
+        for change in (lambda: self.patch(prov, "regular_users", lambda rng: ["root"]),
+                       lambda: self.ctl({"build": "25H1"})):
+            self.assertEqual(self.run_(), 0)
+            change()
+            with self.full_disk():
+                self.assertEqual(self.run_(), 1)
+            for f in (self.p.conf, self.p.params):
+                self.assertFalse(os.path.exists(f), f)
+            self.patch(prov, "regular_users", lambda rng: [ME.pw_name])
+            self.ctl({})
 
     def test_recompiles_only_on_a_change(self):
         self.assertEqual(self.run_(), 0)

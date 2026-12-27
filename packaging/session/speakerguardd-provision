@@ -350,9 +350,31 @@ def write_atomic(path, text, mode=0o644):
                 raise OSError("short write")
             view = view[written:]
         os.fsync(fd)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     finally:
         os.close(fd)
     os.rename(tmp, path)
+
+
+def write_or_keep(path, text, says, mode=0o644):
+    """write_atomic for a file that every start writes again. Each wake
+    provisions again, and on a full disk nothing can be written: a file that
+    already says the same (`says`: its text without the time it was written)
+    then stays, and the start goes on. Any other failure to write raises."""
+    try:
+        write_atomic(path, text, mode)
+    except OSError as e:
+        try:
+            with open(path) as f:
+                same = says(f.read()) == says(text)
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            raise
+        log(f"{path} not written again ({e}); it already says the same")
 
 
 def read_kv(path):
@@ -711,6 +733,12 @@ def fail_closed(p, rec, reasons):
     rec["reasons"] = reasons
 
 
+def report_says(text):
+    """A provisioning report without what differs between two runs that
+    found the same: when it ran, and whether it compiled."""
+    return {k: v for k, v in json.loads(text).items() if k not in ("time", "compiled")}
+
+
 def is_generated(path):
     try:
         with open(path) as f:
@@ -816,7 +844,7 @@ def run_speakers(args, p):
             rec.update(seat_user=user, seat_how=how)
             write_conf(p, conf_text(rec, key, user, pw.pw_uid, card, devices["speaker_dev"], p, src))
             if how == "seat0":
-                write_atomic(p.seat_last, user + "\n")
+                write_or_keep(p.seat_last, user + "\n", str)
         write_raw_rules(p, card, devices, idx)
         rec["result"] = "pass"
     except NoSeatUser as e:
@@ -837,8 +865,8 @@ def run_speakers(args, p):
         # Root only: the records name this Mac's unit (a hash of its serial) and its tuning's
         # provenance. Only root reads them (the gate, provisioning, the self-check's generate);
         # a session reads speakerguardd.conf, graph_state and selfcheck.json instead.
-        write_atomic(p.report, json.dumps(rec, indent=1) + "\n", mode=0o600)
-        write_atomic(p.bind, "".join(f"{k}={rec[k]}\n" for k in ["result", *BIND_KEYS]), mode=0o600)
+        write_or_keep(p.report, json.dumps(rec, indent=1) + "\n", report_says, mode=0o600)
+        write_or_keep(p.bind, "".join(f"{k}={rec[k]}\n" for k in ["result", *BIND_KEYS]), str, mode=0o600)
     except OSError as e:
         log(f"writing the record: {e}")
         return 1
@@ -1310,7 +1338,7 @@ def write_conf(p, text):
         if not os.path.exists(keep):
             os.rename(p.conf, keep)
             log(f"{p.conf} was written by hand; kept as {keep}, and replaced")
-    write_atomic(p.conf, text)
+    write_or_keep(p.conf, text, lambda t: t.split("\n", 1)[1] if t.startswith(GENERATED) else None)
 
 
 def speaker_route(card):
